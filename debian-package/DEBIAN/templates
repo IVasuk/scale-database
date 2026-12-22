@@ -1,0 +1,42 @@
+Template: scale-database/timezone
+Type: string
+Default: Europe/Kyiv
+Description: Default time zone for new databases:
+ Enter an IANA time zone name, for example Europe/Kyiv or UTC.
+ This value is saved for database creation and does not change the system time zone.
+
+Template: scale-database/encoding
+Type: string
+Default: UTF8
+Description: Default encoding for new databases:
+ Enter a PostgreSQL encoding name, for example UTF8.
+ This value is saved for database creation.
+
+Template: scale-database/locale
+Type: string
+Default: uk_UA.UTF-8
+Description: Default locale for new databases:
+ Enter a locale supported by PostgreSQL, for example uk_UA.UTF-8.
+ This value is saved for database creation and does not change system locale settings.
+
+Template: scale-database/replication-address
+Type: string
+Default:
+Description: Address of this node for logical replication:
+ Enter the IP address or DNS name that partner nodes use to reach this
+ PostgreSQL server. Run "ip -br addr" to find interface addresses; enter the
+ address without its CIDR suffix, and do not use loopback. If this node is
+ behind NAT, enter an address reachable by its partners.
+
+Template: scale-database/admin-user
+Type: string
+Default: scale_admin
+Description: PostgreSQL cluster administrator username:
+ Enter the PostgreSQL superuser role used by SCALE tools to administer
+ all databases in this PostgreSQL cluster.
+
+Template: scale-database/admin-password
+Type: password
+Description: PostgreSQL cluster administrator password:
+ Enter the password for the PostgreSQL administrator role.
+ The password is stored in a root-only credentials file.

@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+# Intentionally preserve PostgreSQL service, roles, databases, publications,
+# subscriptions, replication slots, and all cluster data.
+exit 0

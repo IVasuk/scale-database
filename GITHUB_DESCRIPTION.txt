@@ -1,0 +1,1 @@
+Scale PostgreSQL administration and logical replication for registrator/server nodes.

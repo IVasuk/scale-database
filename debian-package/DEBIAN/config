@@ -1,0 +1,41 @@
+#!/bin/bash
+set -e
+. /usr/share/debconf/confmodule
+
+CREDS=/etc/scale-database/credentials.conf
+CONF=/etc/scale-database/scale-database.conf
+SAVED_REPLICATION_ADDRESS=
+
+if [ -r "$CONF" ] && [ -r /usr/lib/scale-database/commands/_common.py ]; then
+    SAVED_REPLICATION_ADDRESS=$(
+        PYTHONPATH=/usr/lib/scale-database python3 - "$CONF" 2>/dev/null <<'PY' || true
+import configparser
+import sys
+
+from commands._common import canonical_replication_address
+
+config = configparser.ConfigParser(interpolation=None)
+config.read(sys.argv[1], encoding="utf-8")
+address = config.get("replication", "address", fallback="").strip()
+if address:
+    print(canonical_replication_address(address))
+PY
+    )
+fi
+
+if [ -n "$SAVED_REPLICATION_ADDRESS" ]; then
+    db_set scale-database/replication-address "$SAVED_REPLICATION_ADDRESS" || true
+else
+    db_fset scale-database/replication-address seen false || true
+fi
+
+if [ ! -r "$CREDS" ]; then
+    db_input high scale-database/admin-user || true
+    db_input high scale-database/admin-password || true
+fi
+db_input high scale-database/timezone || true
+db_input high scale-database/encoding || true
+db_input high scale-database/locale || true
+db_input high scale-database/replication-address || true
+db_go || true
+exit 0

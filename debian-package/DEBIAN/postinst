@@ -1,0 +1,352 @@
+#!/bin/bash
+set -Eeuo pipefail
+
+CONF=/etc/scale-database/scale-database.conf
+CREDS=/etc/scale-database/credentials.conf
+CONFIG_READER=/usr/lib/scale-database/config.py
+log(){ echo "scale-database: $*" >&2; }
+fail(){ log "ERROR: $*"; exit 1; }
+warn(){ log "WARNING: $*"; }
+
+. /usr/share/debconf/confmodule
+
+[ -r "$CONF" ] || fail "missing configuration file $CONF"
+[ -r "$CONFIG_READER" ] || fail "missing configuration reader $CONFIG_READER"
+
+TARGET_TZ=$(python3 "$CONFIG_READER" get "$CONF" database_defaults timezone Europe/Kyiv) ||
+    fail "could not read timezone from $CONF"
+TARGET_ENCODING=$(python3 "$CONFIG_READER" get "$CONF" database_defaults encoding UTF8) ||
+    fail "could not read encoding from $CONF"
+TARGET_LOCALE=$(python3 "$CONFIG_READER" get "$CONF" database_defaults locale uk_UA.UTF-8) ||
+    fail "could not read locale from $CONF"
+PREVIOUS_REPLICATION_ADDRESS=$(python3 "$CONFIG_READER" get "$CONF" replication address "") ||
+    fail "could not read replication address from $CONF"
+
+seed_debconf_from_config() {
+    local question=$1 value=$2
+    db_fget "$question" seen || fail "could not read debconf state for $question"
+    if [ "$RET" != true ]; then
+        db_set "$question" "$value" || fail "could not set initial value for $question"
+    fi
+}
+
+seed_debconf_from_config scale-database/timezone "$TARGET_TZ"
+seed_debconf_from_config scale-database/encoding "$TARGET_ENCODING"
+seed_debconf_from_config scale-database/locale "$TARGET_LOCALE"
+db_get scale-database/timezone || true
+TARGET_TZ="${RET:-$TARGET_TZ}"
+db_get scale-database/encoding || true
+TARGET_ENCODING="${RET:-$TARGET_ENCODING}"
+db_get scale-database/locale || true
+TARGET_LOCALE="${RET:-$TARGET_LOCALE}"
+
+canonicalize_replication_address() {
+    PYTHONPATH=/usr/lib/scale-database python3 - "$1" <<'PY'
+import sys
+
+from commands._common import canonical_replication_address
+
+try:
+    print(canonical_replication_address(sys.argv[1]))
+except ValueError as error:
+    print(error, file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
+db_get scale-database/replication-address ||
+    fail "could not read replication address from debconf"
+TARGET_REPLICATION_ADDRESS="${RET:-}"
+if ! NORMALIZED_REPLICATION_ADDRESS=$(canonicalize_replication_address \
+    "$TARGET_REPLICATION_ADDRESS"); then
+    db_fset scale-database/replication-address seen false || true
+    fail "invalid node replication address; enter an address reachable by partner nodes"
+fi
+TARGET_REPLICATION_ADDRESS=$NORMALIZED_REPLICATION_ADDRESS
+db_set scale-database/replication-address "$TARGET_REPLICATION_ADDRESS" ||
+    fail "could not save replication address in debconf"
+db_fset scale-database/replication-address seen true ||
+    fail "could not update replication address debconf state"
+
+persist_settings() {
+    python3 "$CONFIG_READER" set "$CONF" database_defaults timezone "$TARGET_TZ" ||
+        fail "could not save timezone to $CONF"
+    python3 "$CONFIG_READER" set "$CONF" database_defaults encoding "$TARGET_ENCODING" ||
+        fail "could not save encoding to $CONF"
+    python3 "$CONFIG_READER" set "$CONF" database_defaults locale "$TARGET_LOCALE" ||
+        fail "could not save locale to $CONF"
+}
+
+persist_settings
+
+PG_VERSION=$(python3 "$CONFIG_READER" get "$CONF" postgresql version) ||
+    fail "could not read PostgreSQL version from $CONF"
+PG_CLUSTER=$(python3 "$CONFIG_READER" get "$CONF" postgresql cluster) ||
+    fail "could not read PostgreSQL cluster from $CONF"
+PG_PORT=$(python3 "$CONFIG_READER" get "$CONF" postgresql port) ||
+    fail "could not read PostgreSQL port from $CONF"
+
+PG_ADMIN_USER=
+PG_ADMIN_PASSWORD=
+CREDS_EXISTED=0
+if [ -r "$CREDS" ]; then
+    PG_ADMIN_USER=$(python3 "$CONFIG_READER" get "$CREDS" credentials admin_user) ||
+        fail "could not read PostgreSQL admin user from $CREDS"
+    PG_ADMIN_PASSWORD=$(python3 "$CONFIG_READER" get "$CREDS" credentials admin_password) ||
+        fail "could not read PostgreSQL admin password from $CREDS"
+    CREDS_EXISTED=1
+else
+    db_get scale-database/admin-user || true
+    PG_ADMIN_USER="${RET:-scale_admin}"
+    db_get scale-database/admin-password || true
+    PG_ADMIN_PASSWORD="${RET:-}"
+fi
+
+[[ "$PG_ADMIN_USER" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] ||
+    fail "invalid PostgreSQL role name"
+[ -n "$PG_ADMIN_PASSWORD" ] || fail "administrator password is empty"
+
+command -v pg_lsclusters >/dev/null 2>&1 || fail "pg_lsclusters not found"
+if [ -n "${PG_VERSION:-}" ] && [ -n "${PG_CLUSTER:-}" ]; then
+    LINE=$(pg_lsclusters --no-header | awk -v v="$PG_VERSION" -v c="$PG_CLUSTER" '$1==v && $2==c {print $1,$2,$3,$4; exit}')
+    [ -n "$LINE" ] || fail "configured cluster ${PG_VERSION}/${PG_CLUSTER} not found"
+else
+    mapfile -t FOUND < <(pg_lsclusters --no-header | awk 'NF>=6 {print $1,$2,$3,$4}')
+    [ "${#FOUND[@]}" -eq 1 ] || fail "found ${#FOUND[@]} clusters; set PG_VERSION and PG_CLUSTER in $CONF to select exactly one"
+    LINE="${FOUND[0]}"
+fi
+read -r PG_VERSION PG_CLUSTER PG_PORT PG_STATUS <<<"$LINE"
+
+PGCONF="/etc/postgresql/${PG_VERSION}/${PG_CLUSTER}"
+HBA="$PGCONF/pg_hba.conf"
+HBA_DIR="$PGCONF/pg_hba.d"
+LOCAL_HBA="$HBA_DIR/scale_local_access.conf"
+[ -f "$HBA" ] || fail "missing $HBA"
+id postgres >/dev/null 2>&1 || fail "postgres OS account not found"
+
+# Debian's postgresql.conf normally includes this directory.
+POSTGRES_CONF_D="$PGCONF/conf.d"
+[ ! -L "$POSTGRES_CONF_D" ] || fail "PostgreSQL config directory must not be a symlink: $POSTGRES_CONF_D"
+[ ! -e "$POSTGRES_CONF_D" ] || [ -d "$POSTGRES_CONF_D" ] ||
+    fail "PostgreSQL config path is not a directory: $POSTGRES_CONF_D"
+if [ ! -d "$POSTGRES_CONF_D" ]; then
+    install -d -o postgres -g postgres -m 0755 "$POSTGRES_CONF_D"
+fi
+install -d -o root -g postgres -m 0750 "$HBA_DIR"
+if grep -Fq '# BEGIN scale-database managed include' "$HBA"; then
+    t=$(mktemp "${HBA}.scale-database.XXXXXX")
+    if ! awk '
+        $0=="# BEGIN scale-database managed include" {
+            if (inside) {
+                invalid=1
+                exit 1
+            }
+            replacing=1
+            inside=1
+            if (!managed) {
+                print
+                print "include_dir pg_hba.d"
+                managed=1
+            }
+            next
+        }
+        replacing && $0=="# END scale-database managed include" {
+            if (managed == 1 && !ended) {
+                print
+                ended=1
+            }
+            replacing=0
+            inside=0
+            next
+        }
+        replacing { next }
+        $0=="# END scale-database managed include" {
+            invalid=1
+            exit 1
+        }
+        { print }
+        END {
+            if (inside || invalid || !managed || !ended) exit 1
+        }
+    ' "$HBA" > "$t"; then
+        rm -f "$t"
+        fail "could not normalize managed include blocks in $HBA"
+    fi
+    chown --reference="$HBA" "$t"
+    chmod --reference="$HBA" "$t"
+    mv -f "$t" "$HBA"
+elif ! grep -Eq "^[[:space:]]*include_dir[[:space:]]+('pg_hba\\.d'|\"pg_hba\\.d\"|pg_hba\\.d)([[:space:]]|$)" "$HBA"; then
+    printf "\n# BEGIN scale-database managed include\ninclude_dir pg_hba.d\n# END scale-database managed include\n" >> "$HBA"
+fi
+
+if [ ! -e "$LOCAL_HBA" ]; then
+    t=$(mktemp "$HBA_DIR/.scale_local_access.XXXXXX")
+    cat > "$t" <<'EOF'
+# Managed by the scale-database package.
+host    all             all               127.0.0.1/32         scram-sha-256
+host    replication     all               127.0.0.1/32         scram-sha-256
+EOF
+    chown root:postgres "$t"; chmod 0640 "$t"; mv "$t" "$LOCAL_HBA"
+else
+    log "preserving existing $LOCAL_HBA"
+fi
+
+if ! PYTHONPATH=/usr/lib/scale-database python3 - \
+    "$TARGET_REPLICATION_ADDRESS" "$PG_ADMIN_USER" \
+    "$PREVIOUS_REPLICATION_ADDRESS" <<'PY'
+import sys
+
+from commands._common import (
+    add_replication_peer_hba,
+    canonical_replication_address,
+    remove_replication_peer_hba,
+)
+
+address, user, previous_address = sys.argv[1:]
+path = add_replication_peer_hba(address, "all", user)
+print(f"scale-database: configured local replication HBA rule in {path}")
+
+if previous_address:
+    try:
+        previous_address = canonical_replication_address(previous_address)
+    except ValueError as error:
+        print(
+            "scale-database: WARNING: cannot validate the previous replication "
+            f"address; leaving its HBA rule unchanged: {error}",
+            file=sys.stderr,
+        )
+    else:
+        if previous_address != address:
+            try:
+                remove_replication_peer_hba(previous_address, "all", user)
+            except ValueError as error:
+                print(
+                    "scale-database: WARNING: could not remove the previous "
+                    f"replication HBA rule: {error}",
+                    file=sys.stderr,
+                )
+PY
+then
+    fail "could not configure the local replication HBA rule"
+fi
+python3 "$CONFIG_READER" set "$CONF" replication address "$TARGET_REPLICATION_ADDRESS" ||
+    fail "could not save replication address to $CONF"
+
+if [ "$PG_STATUS" != online ]; then
+    log "starting PostgreSQL cluster ${PG_VERSION}/${PG_CLUSTER}"
+    if ! pg_ctlcluster "$PG_VERSION" "$PG_CLUSTER" start; then
+        fail "could not start PostgreSQL cluster ${PG_VERSION}/${PG_CLUSTER}"
+    fi
+fi
+
+CURRENT_WAL_LEVEL=$(runuser -u postgres -- psql -X -At -p "$PG_PORT" -d postgres \
+    -c 'SHOW wal_level') || fail "could not read wal_level"
+if [ "$CURRENT_WAL_LEVEL" != logical ]; then
+    runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -p "$PG_PORT" -d postgres \
+        -c "ALTER SYSTEM SET wal_level = 'logical';" ||
+        fail "could not enable logical WAL"
+    log "raised wal_level from $CURRENT_WAL_LEVEL to logical"
+else
+    log "preserving wal_level=logical"
+fi
+
+LISTEN_SETTINGS=$(runuser -u postgres -- psql -X -A -t -F $'\t' \
+    -p "$PG_PORT" -d postgres \
+    -c "SELECT setting, source, COALESCE(sourcefile, '')
+        FROM pg_settings
+        WHERE name = 'listen_addresses'") ||
+    fail "could not read listen_addresses configuration"
+[ -n "$LISTEN_SETTINGS" ] || fail "listen_addresses setting was not returned"
+IFS=$'\t' read -r CURRENT_LISTEN_ADDRESSES LISTEN_SOURCE LISTEN_SOURCEFILE \
+    <<<"$LISTEN_SETTINGS"
+[ -n "$LISTEN_SOURCE" ] || fail "could not determine listen_addresses source"
+
+if [ "$LISTEN_SOURCE" = default ]; then
+    runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -p "$PG_PORT" -d postgres \
+        -c "ALTER SYSTEM SET listen_addresses = '*';" ||
+        fail "could not set listen_addresses"
+    log "set listen_addresses='*' because it has no explicit configuration"
+else
+    LISTEN_SOURCE_DESCRIPTION=$LISTEN_SOURCE
+    if [ -n "$LISTEN_SOURCEFILE" ]; then
+        LISTEN_SOURCE_DESCRIPTION+=" ($LISTEN_SOURCEFILE)"
+    fi
+    log "preserving listen_addresses='$CURRENT_LISTEN_ADDRESSES' (source: $LISTEN_SOURCE_DESCRIPTION)"
+
+    LISTEN_IS_LOCAL_ONLY=$(python3 - "$CURRENT_LISTEN_ADDRESSES" <<'PY'
+import ipaddress
+import sys
+
+addresses = [item.strip() for item in sys.argv[1].split(",") if item.strip()]
+
+def is_loopback(address):
+    if address.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
+
+print("yes" if not addresses or all(map(is_loopback, addresses)) else "no")
+PY
+) || fail "could not inspect listen_addresses"
+    if [ "$LISTEN_IS_LOCAL_ONLY" = yes ]; then
+        warn "listen_addresses does not allow remote TCP connections; remote replication may require changing it"
+    fi
+fi
+
+ensure_minimum_setting() {
+    local setting=$1 minimum=$2 current
+    current=$(runuser -u postgres -- psql -X -At -p "$PG_PORT" -d postgres \
+        -c "SHOW $setting") || fail "could not read $setting"
+    [[ "$current" =~ ^[0-9]+$ ]] || fail "invalid current value for $setting: $current"
+    if (( current < minimum )); then
+        runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -p "$PG_PORT" -d postgres \
+            -c "ALTER SYSTEM SET $setting = '$minimum';" ||
+            fail "could not raise $setting to $minimum"
+        log "raised $setting from $current to minimum $minimum"
+    else
+        log "preserving $setting=$current (package minimum: $minimum)"
+    fi
+}
+
+ensure_minimum_setting max_wal_senders 20
+ensure_minimum_setting max_replication_slots 20
+
+# Create the role if absent; update its password only when credentials were re-entered.
+sql=$(mktemp /run/scale-database-role.XXXXXX.sql)
+trap 'rm -f "$sql"' EXIT
+chown postgres:postgres "$sql"; chmod 0600 "$sql"
+SQL_PASSWORD=${PG_ADMIN_PASSWORD//\'/\'\'}
+cat > "$sql" <<EOF
+DO \$scale\$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='${PG_ADMIN_USER}') THEN
+   EXECUTE format('CREATE ROLE %I WITH LOGIN SUPERUSER PASSWORD %L',
+                  '${PG_ADMIN_USER}', '${SQL_PASSWORD}');
+ ELSIF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='${PG_ADMIN_USER}' AND rolsuper) THEN
+   RAISE EXCEPTION 'Role ${PG_ADMIN_USER} exists but is not SUPERUSER';
+ ELSIF ${CREDS_EXISTED} = 0 THEN
+   EXECUTE format('ALTER ROLE %I WITH PASSWORD %L',
+                  '${PG_ADMIN_USER}', '${SQL_PASSWORD}');
+ END IF;
+END
+\$scale\$;
+EOF
+runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -p "$PG_PORT" -d postgres -f "$sql"
+rm -f "$sql"; trap - EXIT
+
+# Save credentials only once, root-only. No password in argv or logs.
+install -d -o root -g root -m 0700 /etc/scale-database
+if [ ! -e "$CREDS" ]; then
+    printf '%s\0%s\0' "$PG_ADMIN_USER" "$PG_ADMIN_PASSWORD" |
+        python3 "$CONFIG_READER" set-credentials "$CREDS" ||
+        fail "could not save PostgreSQL credentials to $CREDS"
+fi
+db_set scale-database/admin-password "" || true
+
+pg_ctlcluster "$PG_VERSION" "$PG_CLUSTER" restart
+WAL=$(runuser -u postgres -- psql -X -At -p "$PG_PORT" -d postgres -c 'SHOW wal_level')
+[ "$WAL" = logical ] || fail "wal_level verification failed"
+log "configured cluster ${PG_VERSION}/${PG_CLUSTER} using role ${PG_ADMIN_USER}"
+exit 0

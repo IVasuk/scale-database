@@ -1,0 +1,61 @@
+#!/bin/bash
+set -euo pipefail
+if [ "${1:-}" = purge ]; then
+    for f in /etc/postgresql/*/*/pg_hba.d/scale_local_access.conf; do
+        [ -f "$f" ] || continue
+        if cmp -s "$f" <(cat <<'EOF'
+# Managed by the scale-database package.
+host    all             all               127.0.0.1/32         scram-sha-256
+host    replication     all               127.0.0.1/32         scram-sha-256
+EOF
+); then rm -f -- "$f"; fi
+    done
+    for d in /etc/postgresql/*/*/pg_hba.d; do
+        [ -d "$d" ] || continue
+        for f in "$d"/scale-database-peer-*.conf; do
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            [ "$(head -n 1 "$f")" = \
+                "# Managed by scale-database; allow logical replication from one peer." ] || continue
+            [ "$(wc -l < "$f")" -eq 2 ] || continue
+            IFS=' ' read -r record_type database role address auth_method extra \
+                < <(sed -n '2p' "$f")
+            [[ "$record_type" = host &&
+               "$database" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ &&
+               "$role" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ &&
+               "$address" =~ ^[A-Za-z0-9.:_/-]+$ &&
+               "$auth_method" = scram-sha-256 &&
+               -z "${extra:-}" ]] || continue
+            digest=$(printf '%s\0%s\0%s' "$database" "$role" "$address" |
+                sha256sum | cut -c1-16)
+            [ "${f##*/}" = "scale-database-peer-${digest}.conf" ] || continue
+            if cmp -s "$f" <(printf \
+                '# Managed by scale-database; allow logical replication from one peer.\nhost    %s        %s        %s    scram-sha-256\n' \
+                "$database" "$role" "$address"); then
+                rm -f -- "$f"
+            fi
+        done
+    done
+    for f in /etc/postgresql/*/*/pg_hba.conf; do
+        [ -f "$f" ] || continue
+        if grep -Fq '# BEGIN scale-database managed include' "$f" &&
+           grep -Fq '# END scale-database managed include' "$f"; then
+            t=$(mktemp "${f}.scale-database.XXXXXX")
+            awk '
+              $0=="# BEGIN scale-database managed include" {skip=1; next}
+              $0=="# END scale-database managed include" {skip=0; next}
+              !skip {print}
+            ' "$f" > "$t"
+            cat "$t" > "$f"; rm -f "$t"
+        fi
+    done
+    for d in /etc/postgresql/*/*/pg_hba.d; do
+        [ -d "$d" ] && rmdir --ignore-fail-on-non-empty "$d" 2>/dev/null || true
+    done
+    # Remove saved secret on purge, but deliberately retain the PostgreSQL role.
+    rm -f /etc/scale-database/credentials.conf
+    . /usr/share/debconf/confmodule
+    for question in admin-user admin-password timezone locale replication-address; do
+        db_fset "scale-database/$question" seen false || true
+    done
+fi
+exit 0

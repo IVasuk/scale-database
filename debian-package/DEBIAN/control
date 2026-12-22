@@ -1,0 +1,12 @@
+Package: scale-database
+Version: 1.1.83
+Section: database
+Priority: optional
+Architecture: all
+Depends: python3, scale-dbms (>= 1.0.68), postgresql, postgresql-client, postgresql-common, locales, tzdata, debconf (>= 0.5)
+Maintainer: SCALE Maintainers <maintainers@example.invalid>
+Description: PostgreSQL configuration and administration support for SCALE
+ Configures PostgreSQL for SCALE, including logical replication, local HBA
+ access, and a dedicated cluster administrator. Time zone and locale selections
+ are saved as defaults for database creation without changing system settings.
+ PostgreSQL databases, roles, and cluster data are preserved on removal.
